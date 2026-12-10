@@ -18,6 +18,7 @@ from agents import (
     AgentBase,
     AgentHookContext,
     AgentHooks,
+    AgentToolInvocation,
     AgentToolStreamEvent,
     FunctionTool,
     MessageOutputItem,
@@ -4380,3 +4381,75 @@ async def test_fresh_runs_isolate_nested_agent_tool_approvals(streamed: bool) ->
     assert executed[1][2] is first_done.context_wrapper.usage
     inner_model.assert_complete()
     outer_model.assert_complete()
+
+
+@pytest.mark.parametrize("streamed", [False, True], ids=["non_streamed", "streamed"])
+@pytest.mark.asyncio
+async def test_agent_as_tool_extractor_preserves_agent_tool_invocation_after_json_resume(
+    streamed: bool,
+) -> None:
+    """Resuming a JSON-serialized RunState must preserve RunResult.agent_tool_invocation."""
+    observed_invocations: list[AgentToolInvocation | None] = []
+    approved_codes: list[str] = []
+
+    @function_tool(needs_approval=True, failure_error_function=None)
+    async def approve_booking(confirmation_code: str) -> str:
+        approved_codes.append(confirmation_code)
+        return f"BOOKING-APPROVED:{confirmation_code}"
+
+    async def extract_result(result: RunResult | RunResultStreaming) -> str:
+        observed_invocations.append(result.agent_tool_invocation)
+        return str(result.final_output)
+
+    async def on_stream(_event: AgentToolStreamEvent) -> None:
+        pass
+
+    child_model = ScriptedModel(
+        steps=[
+            [
+                get_function_tool_call(
+                    "approve_booking", '{"confirmation_code":"BK-7419"}', call_id="child_call"
+                )
+            ],
+            [get_text_message("BOOKING-READY")],
+        ]
+    )
+    child = Agent(name="Booking specialist", model=child_model, tools=[approve_booking])
+    delegate = child.as_tool(
+        tool_name="delegate_booking",
+        tool_description="Delegate booking approval.",
+        custom_output_extractor=extract_result,
+        on_stream=on_stream if streamed else None,
+        failure_error_function=None,
+    )
+
+    outer_args = '{"input":"Approve booking BK-7419."}'
+    parent_model = ScriptedModel(
+        steps=[
+            [get_function_tool_call("delegate_booking", outer_args, call_id="outer_call")],
+            [get_text_message("PARENT-READY")],
+        ]
+    )
+    parent = Agent(name="Travel coordinator", model=parent_model, tools=[delegate])
+
+    paused = await Runner.run(parent, "Approve the pending booking.")
+    assert len(paused.interruptions) == 1
+    assert observed_invocations == []
+
+    restored = await RunState.from_json(parent, paused.to_state().to_json())
+    for interruption in restored.get_interruptions():
+        restored.approve(interruption)
+
+    resumed = await Runner.run(parent, restored)
+    assert resumed.final_output == "PARENT-READY"
+    assert approved_codes == ["BK-7419"]
+    assert len(observed_invocations) == 1
+    invocation = observed_invocations[0]
+    assert invocation is not None
+    assert invocation == AgentToolInvocation(
+        tool_name="delegate_booking",
+        tool_call_id="outer_call",
+        tool_arguments=outer_args,
+    )
+    child_model.assert_complete()
+    parent_model.assert_complete()

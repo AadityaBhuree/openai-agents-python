@@ -972,7 +972,38 @@ class Agent(AgentBase, Generic[TContext]):
                 # post-resume model turns must accrue on the current outer ToolContext,
                 # not on the detached copy _copy_for_run_state now isolates.
                 if resume_state is not None and resume_state._context is not None:
-                    resume_state._context.usage = context.usage
+                    if not isinstance(resume_state._context, ToolContext) and isinstance(
+                        nested_context, ToolContext
+                    ):
+                        # RunState.from_json() restores _context as a plain RunContextWrapper,
+                        # dropping ToolContext metadata needed for RunResult.agent_tool_invocation.
+                        restored_wrapper = resume_state._context
+                        restored_tool_context = ToolContext(
+                            context=nested_context.context,
+                            usage=context.usage,
+                            tool_name=nested_context.tool_name,
+                            tool_call_id=nested_context.tool_call_id,
+                            tool_arguments=nested_context.tool_arguments,
+                            tool_call=nested_context.tool_call,
+                            tool_namespace=nested_context.tool_namespace,
+                            agent=nested_context.agent,
+                            run_config=nested_context.run_config,
+                            turn_input=restored_wrapper.turn_input,
+                            tool_input=(
+                                restored_wrapper.tool_input
+                                if restored_wrapper.tool_input is not None
+                                else nested_context.tool_input
+                            ),
+                        )
+                        restored_wrapper._share_tool_state_with(restored_tool_context)
+                        set_agent_tool_state_scope(
+                            restored_tool_context,
+                            get_agent_tool_state_scope(restored_wrapper)
+                            or resume_state._agent_tool_state_scope_id,
+                        )
+                        resume_state._context = restored_tool_context
+                    else:
+                        resume_state._context.usage = context.usage
 
             if run_result is None:
                 if on_stream is not None:
