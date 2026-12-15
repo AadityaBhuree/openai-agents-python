@@ -490,3 +490,40 @@ async def test_http_error_before_and_after_dispatch(status: int, expected: str) 
             assert "private" not in str(error.value)
             assert error.value.__context__ is None
     assert calls == ["GET", "POST"]
+
+
+@pytest.mark.asyncio
+async def test_direct_message_reply_allows_missing_ids_and_rejects_mismatched_ids() -> None:
+    replies: list[dict[str, Any]] = [
+        {"role": "ROLE_AGENT", "messageId": "m1", "parts": [{"text": "ok"}]},
+        {"role": "ROLE_AGENT", "messageId": "m2", "contextId": "other", "parts": [{"text": "bad"}]},
+        {"role": "ROLE_AGENT", "messageId": "m3", "contextId": "   ", "parts": [{"text": "bad"}]},
+        {"role": "ROLE_AGENT", "messageId": "m4", "parts": [{"text": "resumed"}]},
+        {"role": "ROLE_AGENT", "messageId": "m5", "taskId": "other", "parts": [{"text": "bad"}]},
+        {"role": "ROLE_AGENT", "messageId": "m6", "taskId": "   ", "parts": [{"text": "bad"}]},
+    ]
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        rpc = json.loads(request.content)
+        if rpc["method"] == "GetTask":
+            return envelope(request, task())
+        return envelope(request, {"message": replies.pop(0)})
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as http:
+        client = A2AClient(rpc_url=URL, card=CARD, http_client=http)
+
+        ok = await client.send_message("stock", context_id="c")
+        assert isinstance(ok, Message) and ok.parts[0].text == "ok"
+
+        for _ in range(2):
+            with pytest.raises(A2AError) as err:
+                await client.send_message("stock", context_id="c")
+            assert err.value.reason == "protocol" and err.value.outcome_unknown
+
+        resumed = await client.continue_task("east", task_id="t", context_id="c")
+        assert isinstance(resumed, Message) and resumed.parts[0].text == "resumed"
+
+        for _ in range(2):
+            with pytest.raises(A2AError) as err:
+                await client.continue_task("east", task_id="t", context_id="c")
+            assert err.value.reason == "protocol" and err.value.outcome_unknown

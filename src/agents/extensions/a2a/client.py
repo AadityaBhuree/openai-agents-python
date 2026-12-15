@@ -271,9 +271,10 @@ class _Operation:
         reply = ParseDict(message, Message(), ignore_unknown_fields=True)
         if (
             not reply.message_id.strip()
+            or (reply.task_id and not reply.task_id.strip())
             or (reply.context_id and not reply.context_id.strip())
-            or (sent.task_id and reply.task_id != sent.task_id)
-            or (sent.context_id and reply.context_id != sent.context_id)
+            or (sent.task_id and reply.task_id and reply.task_id != sent.task_id)
+            or (sent.context_id and reply.context_id and reply.context_id != sent.context_id)
         ):
             raise ValueError
         _validate_parts(reply.parts)
